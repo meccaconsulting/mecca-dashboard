@@ -5,16 +5,24 @@ run-name: ${{ inputs.dry_run == 'true' && 'Mail Vorschau' || 'Mail Ausschreibung
 
 # Woechentliche Mail, nachdem alle vorherigen Schritte durch sind:
 #   Samstag 17:41 UTC  Feed (Workflow "Update Ausschreibungen", GitHub startet oft 4-6 h spaeter)
-#   Sonntag 05:00 UTC  Claude-Bewertung (zweiter Lauf 15:00 UTC)
-#   Montag 04:37 UTC   diese Mail (= 05:37 Wien im Winter, 06:37 im Sommer)
-#   Montag 09:23 UTC   Reserve, falls GitHub den ersten Lauf verschluckt
-# GitHub verzoegert geplante Laeufe zur vollen Stunde oft um Stunden oder laesst
-# sie ganz aus, daher ungerade Minuten und ein zweiter Termin. Ein geplanter Lauf
-# sendet nur, wenn seit Montag 00:00 UTC noch kein Lauf erfolgreich gesendet hat
-# (auch ein manueller zaehlt). Manuelle Laeufe senden immer.
+#   Sonntag 05:00 UTC  Claude-Bewertung (Cloud-Routine, zweiter Lauf 15:00 UTC)
+#   direkt danach      diese Mail: Die Routine pusht den Commit
+#                      "Review Ausschreibungen mit Claude", dieser Push startet die Mail.
+#   Montag 04:37 UTC   Reserve, falls die Bewertung nichts committet hat
+#   Montag 09:23 UTC   zweite Reserve
+# Alles laeuft auf GitHub bzw. claude.ai, kein lokaler PC noetig.
+# GitHub startet die geplanten Termine (schedule) nur mit 11-14 h Verspaetung
+# (30.11. und 7.12.: 16:00 bzw. 23:00 UTC statt 04:37/09:23), deshalb haengt
+# die Mail in erster Linie am Push der Bewertung.
+# Automatische Laeufe (Push, Zeitplan) senden nur einmal pro Woche: nur wenn seit
+# Samstag 00:00 UTC noch kein Lauf erfolgreich gesendet hat (auch ein manueller
+# zaehlt). Manuelle Laeufe senden immer.
 # Die Mail warnt, wenn Scraping oder Bewertung nicht gelaufen sind.
 
 on:
+  push:
+    branches: [master]
+    paths: [dash/data.json]
   schedule:
     - cron: "37 4 * * 1"
     - cron: "23 9 * * 1"
@@ -37,18 +45,25 @@ concurrency:
 
 jobs:
   mail:
+    # Bei Push nur, wenn es der Commit der Claude-Bewertung ist (andere Pushes,
+    # die dash/data.json aendern, ergeben einen uebersprungenen Lauf).
+    if: >-
+      github.event_name != 'push' ||
+      startsWith(github.event.head_commit.message, 'Review Ausschreibungen mit Claude')
     runs-on: ubuntu-latest
     steps:
       - name: Diese Woche schon gesendet?
         id: check
-        if: github.event_name == 'schedule'
+        if: github.event_name != 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          MONDAY=$(date -u -d "$(( $(date -u +%u) - 1 )) days ago" +%F)
-          SENT=$(gh api "repos/${{ github.repository }}/actions/workflows/mail-ausschreibungen.yml/runs?status=success&created=>=${MONDAY}&per_page=50" \
+          # Woche ab Samstag 00:00 UTC: Feed (Sa), Bewertung (So) und Reserve (Mo)
+          # liegen damit in derselben Woche.
+          SATURDAY=$(date -u -d "$(( ($(date -u +%u) + 1) % 7 )) days ago" +%F)
+          SENT=$(gh api "repos/${{ github.repository }}/actions/workflows/mail-ausschreibungen.yml/runs?status=success&created=>=${SATURDAY}&per_page=50" \
             --jq "[.workflow_runs[] | select(.id != ${{ github.run_id }} and .display_title == \"Mail Ausschreibungen\")] | length")
-          echo "Erfolgreiche Mail-Laeufe seit ${MONDAY}: ${SENT}"
+          echo "Erfolgreiche Mail-Laeufe seit ${SATURDAY}: ${SENT}"
           if [ "$SENT" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Mail ging diese Woche schon raus, dieser Lauf sendet nicht."
